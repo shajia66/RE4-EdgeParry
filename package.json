@@ -1,0 +1,6 @@
+{
+  "name": "re4-edgeparry",
+  "private": true,
+  "scripts": { "test": "node EdgeTest.cjs && node Compare.cjs" },
+  "dependencies": { "wasmoon": "^1.16.0" }
+}

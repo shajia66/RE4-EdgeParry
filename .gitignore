@@ -1,0 +1,6 @@
+node_modules/
+launch-check/
+/EdgeParry.exe
+*.bak
+*.tmp
+EdgeParry_status.json
