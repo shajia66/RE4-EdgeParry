@@ -21,6 +21,20 @@ local function claw(i)
         if n=="getComponent(System.Type)" and c=="chainsaw.Ch1f8z0BodyUpdater" then return {id=i} end
     end}
 end
+-- Five synthetic strikes, never a recording or a claim about game success.
+local function combo(t,mode)
+    local k={id=171,call=function() end}
+    for i=1,5 do
+        t.p.InputTrigger=false
+        if mode=="switch" then
+            t:sign(i%2+1,0,true,true,k)
+        else
+            t:sign(2,0,false,true,k)
+            if mode=="pulse" then t:step(1);t:sign(2,0,false,false,k) end
+        end
+        t:step(1)
+    end
+end
 local tests={
    play(function(t) t:sign(0,0,false,true) end),
    play(function(t) t:sign(0,0,true,true) end),
@@ -32,7 +46,10 @@ local tests={
    play(function(t) t.p.ActionTarget=claw(7);t.p.IsOpenGui=true;t:update() end),
    play(function(t) t:sign(0,0,true,true,claw(8)); t.p.InputTrigger=false;t:step(1);t:sign(0,0,true,true,claw(9)) end),
    play(function(t) t:sign(23,1,true,true,claw(10)) end),
-   play(function(t) t:sign(0,0,false,true,claw(11)) end)
+   play(function(t) t:sign(0,0,false,true,claw(11)) end),
+   play(function(t) combo(t,"pulse") end),
+   play(function(t) combo(t,"switch") end),
+   play(function(t) combo(t,"hold") end)
 }
 return table.concat(tests,",")
 `;
@@ -41,13 +58,14 @@ return table.concat(tests,",")
     ['v1/EdgeParry.lua','0,1,0,0,0,1,0,0,1,0,0'],
     ['package-1.1/EdgeParry.lua','0,1,1,1,1,2,0,0,1,0,0'],
     ['package-1.2/EdgeParry.lua','0,1,1,1,1,2,0,1,2,0,1'],
+    ['package-1.3/EdgeParry.lua','0,1,1,1,1,2,0,1,2,0,1'],
     ['EdgeParry.lua','0,1,1,1,1,2,0,1,2,0,1']
   ]){
     const l=await new LuaFactory().createEngine();
     try {
       const result=await l.doString('local function mod(_ENV)\n'+read(name)+'\nend\n'+hooks+replay);
       console.log(name,result);
-      assert.equal(result,expected);
+      assert.equal(result,expected+(name==='EdgeParry.lua'?',5,5,1':',0,1,0'));
     } finally { l.global.close(); }
   }
 })().catch(err=>{console.error(err);process.exitCode=1});

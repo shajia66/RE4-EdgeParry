@@ -1,4 +1,4 @@
--- Edge Parry 1.3 | Resident Evil 4 (2023), REFramework Lua
+-- Edge Parry 1.3.1 | Resident Evil 4 (2023), REFramework Lua
 -- Single-player only. Never synthesize OS input, change save data, or bypass damage checks.
 if reframework:get_game_name() ~= "re4" then return end
 
@@ -20,16 +20,19 @@ local boss={on=true, signals=0, tries=0, replies=0, prompts=0, just=0,
 local waiting, ambiguous, late, upgrades = {},0,0,0
 local meleeSource, dodge
 local sentThisFrame={}
+local knife={on=true,signals=0,tries=0,replies=0,just=0,regular=0,windows=0,
+             special=0,blocked=0,manual=0,noKnife=0,rush=0,cache={},last="None"}
 local config="EdgeParry_settings.json"
 local loaded,prefs=pcall(json.load_file,config)
 if loaded and type(prefs)=="table" then
+    if type(prefs.krauser)=="boolean" then knife.on=prefs.krauser end
     if type(prefs.strict)=="boolean" then strict=prefs.strict end
     if type(prefs.ranged)=="boolean" then ranged=prefs.ranged end
     if type(prefs.saddler)=="boolean" then boss.on=prefs.saddler end
 end
 prefs=nil
 local function saveSettings()
-    local ok,v=pcall(json.dump_file,config,{strict=strict,ranged=ranged,saddler=boss.on})
+    local ok,v=pcall(json.dump_file,config,{strict=strict,ranged=ranged,saddler=boss.on,krauser=knife.on})
     if not ok or v==false then log.warn("[EdgeParry] Cannot save settings") end
 end
 local function reset_boss()
@@ -42,12 +45,13 @@ local function reset_gate()
     pending, latestMelee, shots, types = nil, nil, {}, {}
     lastDriver, lastSource, lastWasShot = nil, nil, false
     waiting,meleeSource,dodge={},nil,nil
+    knife.window,knife.cue,knife.tag,knife.stop,knife.cache=nil,nil,nil,nil,{}
     reset_boss()
 end
 local function report()
     local data = {
         state=status, detail=detail, attempts=requests, perfect=-1, confirmed=positives,
-        version="1.3", enabled=active, strict=strict, windows=windows, signs=signs,
+        version="1.3.1", enabled=active, strict=strict, windows=windows, signs=signs,
         saddler=boss.on, saddlerSignals=boss.signals, saddlerAttempts=boss.tries,
         saddlerResponses=boss.replies, saddlerPromptAttempts=boss.prompts,
         saddlerJustAttempts=boss.just, saddlerRearmed=boss.rearmed,
@@ -57,6 +61,11 @@ local function report()
         projectileActSignals=shotAct, projectileWindowAttempts=shotReady,
         projectileTargetAttempts=shotTarget, projectileUpgrades=upgrades,
         ambiguousResponses=ambiguous, lateResponses=late,
+        krauser=knife.on, krauserSignals=knife.signals, krauserSpecialSignals=knife.special,
+        krauserAttempts=knife.tries, krauserResponses=knife.replies, krauserWindows=knife.windows,
+        krauserJustAttempts=knife.just, krauserRegularAttempts=knife.regular, krauserLast=knife.last,
+        krauserBlocked=knife.blocked, krauserExistingInput=knife.manual, krauserNoKnife=knife.noKnife,
+        krauserRushSignals=knife.rush,
         last=note, bindings=bind
     }
     local ok, v = pcall(json.dump_file, OUT, data)
@@ -158,6 +167,9 @@ local function setup()
     local accepting = prop(pt,"Accepting","accepting",bool,true)
     local currentKind,parryEnum = prop(pt,"CurrentParryType","kind",nil,true)
     local throwSign = enum(signEnum,"ThrowingParry",3)
+    local normalKnife=enum(signEnum,"Ch1b7z0NormalParry",1)
+    local specialKnife=enum(signEnum,"Ch1b7z0SpecialParry",2)
+    bind.krauserNormal,bind.krauserSpecial=normalKnife,specialKnife
     local throwKind = parryEnum and enum(parryEnum,"Throw",nil)
     bind.throwSign,bind.throwKind=throwSign,throwKind
     -- Some projectiles can arrive with a normal action sign. Only identify
@@ -219,12 +231,34 @@ local function setup()
         boss.cache[k]={at=frame,yes=yes}
         return yes
     end
+    -- Fallback for Normal signs and a target-only knife prompt. No scene scans.
+    local knifeTypes={}
+    for _,name in ipairs({"Ch1b7z0HeadUpdater","Ch1b7z0BodyUpdater"}) do
+        local ok,t=pcall(sdk.typeof,"chainsaw."..name)
+        if ok and t then knifeTypes[#knifeTypes+1]=t end
+    end
+    local function knifeTarget(obj,k)
+        if not knife.on or not k or not obj then return false end
+        local c=knife.cache[k]
+        if c and frame-c.at<=6 then return c.yes end
+        local yes=false
+        for depth=0,2 do
+            if not obj then break end
+            for _,ty in ipairs(knifeTypes) do
+                if safeCall(obj,"getComponent(System.Type)",ty) then yes=true;break end
+            end
+            if yes then break end
+            obj=safeCall(safeCall(safeCall(obj,"get_Transform"),"get_Parent"),"get_GameObject")
+        end
+        knife.cache[k]={at=frame,yes=yes}
+        return yes
+    end
     local inputSetter = not inputField and lookup(pt,"set_InputTrigger",true)
-    local function issue(d,p,shot,reason,saddlerGate,perfect,sourceKey)
+    local function issue(d,p,shot,reason,attackGate,perfect,sourceKey)
         local who = id(d)
         local gate
-        if saddlerGate then
-            gate=saddlerGate
+        if attackGate then
+            gate=attackGate
             if gate.done or sentThisFrame[who] then return end
         elseif shot then
             gate=shots[shot]
@@ -256,11 +290,16 @@ local function setup()
         -- Yield to an existing manual input. No repeated requests for a sustained sign.
         if triggered(p) or (queued and queued(p)) or (action and action(p)) then
             if gate then gate.done=true else issued=true end
+            if gate and gate.knife then knife.manual=knife.manual+1;knife.last="Existing input" end
             note,dirty = "Existing parry input", true
             return
         end
         local h = head:call(d)
         if not h or not armed:call(h) then
+            if gate and gate.knife and not gate.noKnife then
+                gate.noKnife=true
+                knife.noKnife,knife.last,dirty=knife.noKnife+1,"No usable knife",true
+            end
             note = "No usable parry weapon"
             return
         end
@@ -276,10 +315,15 @@ local function setup()
         lastDriver,lastSource,lastWasShot=who,shot,shot~=nil
         -- Keep only scalar identities and Lua gates. A retry belongs to the same attack.
         local entry=gate or {}
-        entry.sent,entry.category=frame,saddlerGate and "boss" or shot and "shot" or "melee"
+        entry.sent,entry.category=frame,entry.knife and "krauser" or attackGate and "boss" or shot and "shot" or "melee"
         waiting[entry]=true
         lastRequest,requests,dirty,note=frame,requests+1,true,"Parry requested"
-        if saddlerGate then
+        if entry.knife then
+            knife.tries=knife.tries+1
+            entry.mode=reason
+            if reason=="perfect" then knife.just=knife.just+1 else knife.regular=knife.regular+1 end
+            knife.last,note=reason,"Krauser / "..reason
+        elseif attackGate then
             gate.sent,gate.mode=frame,reason
             boss.tries,boss.last=boss.tries+1,reason
             if reason=="perfect" then boss.just=boss.just+1 else boss.prompts=boss.prompts+1 end
@@ -297,6 +341,63 @@ local function setup()
         if not knifePrompt then return false end
         local ok,open=pcall(knifePrompt,p)
         return ok and open==true
+    end
+    -- Keep player updates and incoming signs on the same gate. A sustained
+    -- signal, repeated hooks or an unchanged prompt do not imply five strikes.
+    local function knifeWindow(d,p,who,kind,perfect,ordinary,tag)
+        local g=knife.window
+        local sign=kind~=nil
+        local gui=prompt(p)
+        local opened=perfect or ordinary or gui
+        local rush=tag and tag.rush
+        local act=tag and tag.action
+        local fresh=not g or g.who~=who or frame-g.seen>1
+        if not fresh and g.done and frame>g.start then
+            if sign then
+                fresh=(kind~=0 and g.kind and g.kind~=kind)
+                    or (ordinary and g.act==false) or (perfect and g.just==false and g.wasPerfect)
+                    or (rush and g.rush==false and opened)
+                    or (act and g.action and act~=g.action and opened)
+            end
+            if gui and g.gui==false and g.hadGui then fresh=true end
+            if g.closed and opened then fresh=true end
+        end
+        if not sign and g and g.done and frame>g.start and perfect and g.playerJust==false and g.hadPlayerJust then
+            fresh=true
+        end
+        if fresh then
+            g={who=who,knife=true,start=frame}
+            -- A generic player update can precede identification by the incoming
+            -- knife sign. Adopt an already consumed melee edge on this frame.
+            if who==owner and issued and lastSeen==frame then
+                g.done=true
+                issued=false
+                lastSeen=-100
+            end
+            knife.window=g
+        end
+        g.seen=frame
+        if sign then
+            if kind~=0 then g.kind=kind end
+            g.act,g.just=ordinary==true,perfect==true
+            if tag then g.action,g.rush=act,rush end
+        else
+            g.playerJust=perfect==true
+            g.hadPlayerJust=g.hadPlayerJust or perfect
+        end
+        g.gui=gui
+        g.hadGui=g.hadGui or gui
+        if not opened then return end
+        if not g.open then
+            g.open,g.start=true,frame
+            knife.windows,windows,dirty=knife.windows+1,windows+1,true
+        end
+        if perfect then
+            g.wasPerfect=true
+            if g.done and g.sent and g.mode~="perfect" and not g.confirmed and not g.uncertain
+              and frame>g.sent and not (accepting and accepting(p)) then g.done=false end
+        end
+        issue(d,p,nil,perfect and "perfect" or ordinary and "action" or "knife prompt",g)
     end
     local function bossWindow(d,p,key,perfect,reason,sign)
         local who=id(d)
@@ -344,8 +445,16 @@ local function setup()
         local d=sdk.to_managed_object(args[2])
         if not d then return end
         local who=id(d)
+        local specific=kind==normalKnife or kind==specialKnife
+        local tag=knife.on and knife.tag
+        if tag and (tag.at~=frame or not tag.info or tag.info~=id(s)) then tag=nil end
         -- Normal, both Krauser signs, projectiles, special knife and Garrador.
-        if buttonType(s)~=0 or not (kind and (kind==throwSign or (kind>=0 and kind<5) or kind==13)) then
+        if buttonType(s)~=0 or not (kind and (specific or kind==throwSign or (kind>=0 and kind<5) or kind==13)) then
+            if knife.on and (specific or tag or knifeTarget(obj,k) or
+                (knife.cue and knife.cue.who==who and frame-knife.cue.at<=1)) then
+                knife.stop,knife.cue={who=who,at=frame},nil
+                knife.blocked,dirty=knife.blocked+1,true
+            end
             -- Sidestep and backflip are not requests to raise the knife.
             if kind==11 or kind==23 then dodge={who=who,at=frame} end
             if boss.on and (kind==11 or kind==23 or isBoss(obj,k)) then
@@ -359,6 +468,16 @@ local function setup()
         if not p then return end
         local perfect=isJust(s)
         local ordinary=isAction and isAction(s)
+        if knife.on and kind~=throwSign and (specific or (kind==0 and (tag or knifeTarget(obj,k)))) then
+            latestMelee={at=frame,who=who,source=k,knife=true}
+            knife.signals,dirty=knife.signals+1,true
+            if kind==specialKnife then knife.special=knife.special+1 end
+            if tag and tag.rush then knife.rush=knife.rush+1 end
+            knife.cue,knife.stop=latestMelee,nil
+            knifeWindow(d,p,who,kind,perfect,ordinary,tag)
+            return
+        end
+        knife.cue=nil
         if kind==throwSign or isShell(obj,k) then
             shotSignals,dirty=shotSignals+1,true
             if perfect then shotJust=shotJust+1 end
@@ -391,17 +510,33 @@ local function setup()
         local p=d and info(d)
         if not p then return end
         local available=enabled(p) or (enabling and enabling(p))
-        if not available and not (boss.on and prompt(p)) then
+        local who=id(d)
+        if not available and not ((boss.on or knife.on) and prompt(p)) then
+            local g=knife.window
+            if g and g.who==who and g.playerOpen then g.closed=true end
             if boss.gate and boss.gate.opened and boss.gate.who==id(d) then boss.gate.closed=true end
             return
         end
-        local who=id(d)
         local perfect=just(p)
         local recent=pending and pending.who==who and frame-pending.at<=1
         local melee=latestMelee and latestMelee.who==who and frame-latestMelee.at<=1
         local obj=target and target(p)
         local k=id(obj)
         if not k and dodge and dodge.who==who and frame-dodge.at<=1 then return end
+        if knife.on then
+            local cue=knife.cue
+            local g=knife.window
+            local continuing=g and g.who==who and g.playerOpen and not g.closed and frame-g.seen<=1
+            local linked=cue and cue.who==who and (frame-cue.at<=1 or continuing)
+                and (not k or not cue.source or cue.source==k)
+            local live=linked or (not recent and knifeTarget(obj,k))
+            if knife.stop and knife.stop.who==who and frame-knife.stop.at<=1 and (live or not k) then return end
+            if live then
+                knifeWindow(d,p,who,nil,perfect,linked and available,nil)
+                knife.window.playerOpen=true
+                return
+            end
+        end
         local tagged=boss.on and boss.cue and boss.cue.who==who and frame-boss.cue.at<=1
         local fromBoss=boss.on and (isBoss(obj,k) or (tagged and (not k or k==boss.cue.source)))
         if fromBoss and not (recent and (not k or k==pending.source) and not melee) then
@@ -472,6 +607,27 @@ local function setup()
         return true
     end)
     bind.saddlerObserver=okTag and installed==true
+    -- Optional, read-only observer for anonymous hitboxes. Never hook a base
+    -- implementation shared by the rest of the enemy roster.
+    local okKnife,attached=pcall(function()
+        local name="chainsaw.Ch1b7z0HeadUpdater"
+        local t=sdk.find_type_definition(name)
+        local m=t and t:get_method("onPlHitActionSign")
+        if not m or not readSignal or m:is_static() or m:get_declaring_type():get_full_name()~=name
+          or m:get_num_params()~=1 or m:get_param_types()[1]:get_full_name()~="chainsaw.ActionSignHitInfo"
+          or m:get_return_type():get_full_name()~="System.Void" then return false end
+        local function capture(args)
+            local enemy=sdk.to_managed_object(args[2])
+            local s=sdk.to_managed_object(args[3])
+            if not enemy or not s or enemy:get_type_definition():get_full_name()~=name then return end
+            local act=safeCall(enemy,"get_CurrentAction")
+            knife.tag={at=frame,info=id(s),action=type(act)=="number" and act~=0 and act or nil,
+                rush=safeCall(enemy,"get__EnableRushParry")}
+        end
+        sdk.hook(m,function(args) if active and knife.on and not busy then pcall(capture,args) end end,original)
+        return true
+    end)
+    bind.krauserObserver=okKnife and attached==true
     -- Keep the original methods, damage, animation and durability rules intact.
     if readSignal then sdk.hook(incoming,guarded(signal),original) end
     sdk.hook(update,guarded(check),original)
@@ -491,7 +647,8 @@ local function setup()
                 elseif candidate and frame-candidate.sent<=8 then
                     candidate.confirmed=true
                     positives=positives+1
-                    if candidate.category=="boss" then boss.replies=boss.replies+1
+                    if candidate.category=="krauser" then knife.replies=knife.replies+1
+                    elseif candidate.category=="boss" then boss.replies=boss.replies+1
                     elseif candidate.category=="shot" then shotReplies=shotReplies+1 end
                 elseif candidate then
                     late=late+1
@@ -503,8 +660,8 @@ local function setup()
         end
         return ret
     end)
-    bind.events=(readSignal and 4 or 3)+(bind.saddlerObserver and 1 or 0)
-    status,active,detail="ready",true,"RE4 / Edge 1.3 / TDB "..sdk.get_tdb_version().." / "..bind.events.." callbacks"
+    bind.events=(readSignal and 4 or 3)+(bind.saddlerObserver and 1 or 0)+(bind.krauserObserver and 1 or 0)
+    status,active,detail="ready",true,"RE4 / Edge 1.3.1 / TDB "..sdk.get_tdb_version().." / "..bind.events.." callbacks"
     log.info("[EdgeParry] "..detail)
 end
 
@@ -521,6 +678,7 @@ re.on_frame(function()
         for e in pairs(waiting) do if frame-e.sent>30 then waiting[e]=nil end end
         for k,c in pairs(types) do if frame-c.at>10 then types[k]=nil end end
         for k,g in pairs(shots) do if frame-g.seen>2 then shots[k]=nil end end
+        for k,c in pairs(knife.cache) do if frame-c.at>6 then knife.cache[k]=nil end end
         for k,c in pairs(boss.cache) do if frame-c.at>8 then boss.cache[k]=nil end end
     end
     local down=reframework:is_key_down(0x77)
@@ -543,6 +701,9 @@ re.on_draw_ui(function()
         if changed then ranged=value; reset_gate(); saveSettings(); dirty=true end
         changed,value=imgui.checkbox("Saddler: knife prompt assist",boss.on)
         if changed then boss.on=value; reset_gate(); saveSettings(); dirty=true end
+        changed,value=imgui.checkbox("Krauser: knife combo assist",knife.on)
+        if changed then knife.on=value; reset_gate(); saveSettings(); dirty=true end
+        imgui.text("Krauser  "..knife.tries.."    Responses  "..knife.replies.."    Signals  "..knife.signals)
         imgui.text("Requests  "..requests.."    Positive responses  "..positives)
         imgui.text("Projectiles  "..shotRequests.."    Positive responses  "..shotReplies)
         imgui.text("Saddler  "..boss.tries.."    Positive responses  "..boss.replies)

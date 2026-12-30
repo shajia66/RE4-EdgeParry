@@ -30,6 +30,8 @@ local function fresh(opt)
             get_data=function(_,o) assert(not o);return v end}
     end
     if not opt.noEnum then
+        enumEntry(num,"Ch1b7z0NormalParry",opt.normal or 1)
+        enumEntry(num,"Ch1b7z0SpecialParry",opt.special or 2)
         enumEntry(num,"ThrowingParry",opt.throw or 3)
         enumEntry(parryKind,"Throw",opt.kind or 1)
     end
@@ -62,6 +64,13 @@ local function fresh(opt)
     field(info,"CurrentParryType",parryKind)
     field(info,"IsOpenGui",boolean)
     field(info,"Accepting",boolean)
+    local knifeHead=typ("chainsaw.Ch1b7z0HeadUpdater")
+    if opt.knifeHook then
+        method(knifeHead,"onPlHitActionSign",void,hit)
+        knifeHead.methods.onPlHitActionSign.get_declaring_type=function()
+            return opt.sharedHook and typ("chainsaw.EnemyHeadUpdater") or knifeHead
+        end
+    end
     local bossBase=typ("chainsaw.Ch1f8z0HeadUpdaterBase")
     if opt.bossHook then
         method(bossBase,"onPlHitActionSign",void,hit)
@@ -102,6 +111,7 @@ local function fresh(opt)
             end,
             find_type_definition=function(n)
                 if n==driver:get_full_name() then return driver end
+                if opt.knifeHook and n==knifeHead:get_full_name() then return knifeHead end
                 if opt.bossHook and n==bossBase:get_full_name() then return bossBase end
             end,
             get_tdb_version=function() return 71 end,
@@ -217,7 +227,7 @@ local function ranged(opt)
 end
 local option="Projectiles: allow regular timing"
 local aa=ranged()
-expect("1.3 strict melee and both assists on by default",aa.report.version=="1.3" and aa.report.ranged and aa.report.strict and aa.report.saddler)
+expect("1.3.1 strict melee and both assists on by default",aa.report.version=="1.3.1" and aa.report.ranged and aa.report.strict and aa.report.saddler)
 aa:sign(0,0,false,true,enemy)
 expect("melee unaffected by projectile window",aa.calls==0)
 aa:sign(3,0,false,true,axe);aa:reply(1);aa.flush()
@@ -434,5 +444,91 @@ do
     expect("no speculative upgrade on missing target",t.calls==1)
     local u=fresh();u:update();u:update(nil,u.other);u.p.InputTrigger=false;u:sign(3,0,true,true,axe)
     expect("per-player limit survives interleaved drivers",u.calls==2)
+end
+-- Human Krauser. Synthetic game events, not time-based key presses.
+do
+    local knife=part(171,"Ch1b7z0HeadUpdater")
+    local blade=part(172,nil,"knife",part(173,"Ch1b7z0BodyUpdater"))
+    local optionK="Krauser: knife combo assist"
+    for _,opt in ipairs({{}, {getter=true},{backing=true},{noTypes=true},{noEnum=true},{special=41}}) do
+        local t=ranged(opt)
+        for n=1,5 do
+            t:sign(opt.special or 2,0,false,true,enemy)
+            t:reply(1);t.p.InputTrigger=false;t:step(1)
+            t:sign(opt.special or 2,0,false,true,enemy)
+            t:step(1);t:sign(opt.special or 2,0,false,false,enemy);t:step(1)
+        end
+        t.flush()
+        expect("five distinct regular edges "..t.report.bindings.krauserSpecial,t.calls==5 and t.report.krauserWindows==5
+          and t.report.krauserResponses==5 and t.report.krauserAttempts==5 and t.report.krauserSpecialSignals==15)
+    end
+    for _,obj in ipairs({knife,blade}) do
+        local t=ranged()
+        t.p.ActionTarget=obj;t.p.IsEnable=true
+        for n=1,5 do
+            t.p.IsOpenGui=true;t:update();t:update("updateParryRequest")
+            t:step(1);t.p.InputTrigger=false;t.p.IsOpenGui=false;t:update();t:step(1)
+        end
+        expect("five GUI edges with live target "..obj.id,t.calls==5)
+        local u=ranged();u:sign(0,0,false,true,obj);u.flush()
+        expect("generic sign on verified component "..obj.id,u.calls==1 and u.report.krauserAttempts==1)
+    end
+    local t=ranged()
+    t.p.IsEnable=true;t.p.ActionTarget=knife
+    for i=1,5 do
+        t.p.JustTiming=true;t:update();t.p.InputTrigger=false;t:step(1)
+        t.p.JustTiming=false;t:update();t:step(1)
+    end
+    expect("five player-only perfect edges on held enabled flag",t.calls==5)
+    for _,k in ipairs({"InputTrigger","RequestReserve","RequestAction"}) do
+        local a=ranged();a.p[k]=true;a:sign(2,0,false,true,knife);a.p[k]=false;a:step(1);a:sign(2,0,true,true,knife)
+        a.flush();expect("manual "..k.." wins",a.calls==0 and a.report.krauserExistingInput==1)
+    end
+    local a=ranged();a.d.head.armed=false;a:sign(2,0,false,true,knife);a.flush()
+    expect("no knife",a.calls==0 and a.report.krauserNoKnife==1)
+    local b=ranged();b:step(1,true);b:sign(2,0,true,true,knife);expect("F8 blocks knife assist",b.calls==0)
+    local c=ranged();c:option(optionK,false);c:sign(1,0,false,true,knife);c:sign(2,0,false,true,knife)
+    expect("strict fallback and persist",c.calls==0 and not ranged({prefs=c.saved}).report.krauser)
+    c:sign(1,0,true,true,knife);c.flush();expect("disabled keeps base perfect",c.calls==1 and c.report.krauserAttempts==0)
+    for _,pair in ipairs({{2,1},{11,0},{23,0},{7,0}}) do
+        local m=ranged();m.p.IsOpenGui=true;m.p.ActionTarget=knife;m.p.IsEnable=true;m.p.JustTiming=true
+        m:sign(pair[1],pair[2],true,true,knife);m:update()
+        expect("exclude evade or invalid "..pair[1],m.calls==0)
+    end
+    local x=ranged();x:sign(2,0,false,false,enemy);x:update();expect("cue alone is insufficient",x.calls==0)
+    local y=ranged();y.p.IsEnable=true;y.p.ActionTarget=enemy;y:sign(2,0,false,false,enemy);y:update()
+    expect("named cue plus enabled player window",y.calls==1)
+    local z=ranged();z.p.ActionTarget=part(175,"Ch1b7z1HeadUpdater");z.p.IsOpenGui=true;z:update()
+    expect("other form not classified by name",z.calls==0)
+    for _,reply in ipairs({false,true}) do
+        local m=ranged();m:sign(2,0,false,true,knife);if reply then m:reply(1) end
+        for n=1,8 do m:step(1);m.p.InputTrigger=false;m:sign(2,0,true,true,knife) end
+        expect("bounded upgrade confirmed="..tostring(reply),m.calls==(reply and 1 or 2))
+    end
+    local q=ranged()
+    q:sign(2,0,true,true,enemy);q.p.IsEnable=true;q.p.JustTiming=true;q.p.ActionTarget=enemy
+    for i=1,12 do q.p.InputTrigger=false;q:update();q:update("updateParryRequest");q:step(1) end
+    expect("held player window stays deduplicated beyond cue lifetime",q.calls==1)
+    q.p.IsEnable=false;q:update();q.p.JustTiming=false;q:step(1);q.p.IsEnable=true;q:update()
+    expect("closed player window releases generic target",q.calls==1)
+    local g=ranged()
+    g.p.ActionTarget=knife;g.p.IsEnable=true
+    for i=1,5 do
+        g:sign(1,0,false,true,knife);g:update();g:reply(1);g.p.InputTrigger=false;g:step(1)
+        g.p.JustTiming=true;g:sign(1,0,true,true,knife);g:update();g:step(1)
+        g.p.JustTiming=false;g:sign(1,0,false,false,knife);g:update();g:step(1)
+    end
+    expect("mixed sign and player windows stay at five after replies",g.calls==5)
+    local h=ranged({knifeHook=true})
+    local actor={get_type_definition=function() return {get_full_name=function() return "chainsaw.Ch1b7z0HeadUpdater" end} end}
+    function actor:call(n) if n=="get_CurrentAction" then return self.act end return true end
+    for n=1,5 do
+        actor.act=100+n
+        local ev={id=n,OwnerGameObject=enemy,SignType=0,ButtonType=0,ActTiming=true}
+        h:update("onPlHitActionSign",actor,ev);h:update("onHitActionSign",nil,ev)
+        h.p.InputTrigger=false;h:step(1)
+    end
+    h.flush();expect("five verified action transitions",h.calls==5 and h.report.krauserRushSignals==5)
+    local j=ranged({knifeHook=true,sharedHook=true});expect("never hook shared parent",not j.hooks.onPlHitActionSign)
 end
 print("PASS "..passed)
