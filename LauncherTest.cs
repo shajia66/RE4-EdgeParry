@@ -44,7 +44,7 @@ namespace EdgeParry
         }
         static void Upgrade(Setup app,string root,string live,string off,string fw,string fixture,byte[] original,string version)
         {
-            if (!File.Exists(fixture)) { Console.WriteLine("SKIP optional " + version + " fixture"); return; }
+            if (!File.Exists(fixture)) throw new IOException("Missing fixture " + version);
             byte[] legacy = File.ReadAllBytes(fixture);
             File.WriteAllBytes(live,legacy);
             Snapshot v = app.Inspect(root);
@@ -56,9 +56,19 @@ namespace EdgeParry
             Check(!File.Exists(backup) && app.Inspect(root).LegacyVersion==version,"no changes during play");
             app.Change(root,true,null);
             v=app.Inspect(root);
-            Check(!v.Legacy && v.Active && v.CanChange && File.Exists(backup),"upgrade active " + version + " to 1.2");
+            Check(!v.Legacy && v.Active && v.CanChange && File.Exists(backup),"upgrade active " + version + " to 1.3");
             Check(Convert.ToBase64String(File.ReadAllBytes(backup))==Convert.ToBase64String(legacy),"backup is exact");
+            if (version=="1.2")
+            {
+                Reject(delegate {busy.Restore12(root);},"block rollback during play");
+                app.Restore12(root);
+                Check(app.Inspect(root).LegacyVersion=="1.2" && File.Exists(backup),"restore 1.2 without consuming backup");
+                string[] saved=Directory.GetFiles(fw,"EdgeParry-v1.3-*.lua.bak");
+                Check(saved.Length==1 && Convert.ToBase64String(File.ReadAllBytes(saved[0]))==Convert.ToBase64String(original),"rollback preserves 1.3 exactly");
+                File.WriteAllBytes(live,original);
+            }
             File.WriteAllText(backup,"leave this backup alone");
+            if (version=="1.2") Reject(delegate {app.Restore12(root);},"reject modified rollback backup");
             app.Change(root,false,null);
             File.WriteAllBytes(off,legacy);
             v=app.Inspect(root);
@@ -126,6 +136,10 @@ namespace EdgeParry
             Upgrade(app,root,live,off,fw,fixture,original,"1.0");
             string v11 = args.Length<2 ? Path.Combine(scratch,"..","package-1.1","EdgeParry.lua") : args[1];
             Upgrade(app,root,live,off,fw,v11,original,"1.1");
+            Upgrade(app,root,live,off,fw,Path.Combine(scratch,"..","package-1.2","EdgeParry.lua"),original,"1.2");
+            File.WriteAllText(data,"{\"state\":\"ready\",\"version\":\"1.3\",\"ambiguousResponses\":3,\"lateResponses\":2,\"projectileUpgrades\":1}");
+            var stats=app.Inspect(root).Last;
+            Check(stats.VersionLabel=="1.3" && stats.Ambiguous==3 && stats.Late==2 && stats.Upgrades==1,"1.3 counters");
             File.WriteAllText(data,"{\"state\":\"ready\",\"attempts\":10,\"perfect\":9,\"detail\":\"OK\"}");
             Report r = app.Inspect(root).Last;
             Check(r.Detail == "OK" && r.Attempts == 10 && r.Perfect == 9,"report fields");
@@ -146,7 +160,7 @@ namespace EdgeParry
             Render(root,Path.Combine(scratch,"active-legacy.png"),1.0f,true);
             File.WriteAllText(data,"{\"state\":\"ready\",\"version\":\"1.2\",\"attempts\":32,\"confirmed\":17,\"strict\":true,\"ranged\":true,\"projectileAttempts\":9,\"projectileResponses\":5,\"projectileSignals\":142,\"saddler\":true,\"saddlerAttempts\":8,\"saddlerResponses\":4,\"saddlerSignals\":101}");
             r=app.Inspect(root).Last;
-            Check(r.VersionLabel=="1.2" && !r.OldRecord && r.Saddler==true && r.SaddlerSummary.Contains("尝试 8") &&
+            Check(r.VersionLabel=="1.2 旧版" && r.OldRecord && r.Saddler==true && r.SaddlerSummary.Contains("尝试 8") &&
                 r.SaddlerSummary.Contains("响应 4") && r.SaddlerSummary.Contains("信号 101"),"1.2 Saddler stats");
             Check(r.ProjectileSummary.Contains("尝试 9") && r.ProjectileSummary.Contains("响应 5") && r.ProjectileSummary.Contains("信号 142"),"1.2 projectile stats");
             Check(r.Timing.Contains("萨德勒和远程"),"1.2 default timing");

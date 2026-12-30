@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("瞬刃 · RE4 自动弹刀")]
 [assembly: AssemblyProduct("瞬刃 · RE4 自动弹刀")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace EdgeParry
 {
@@ -39,10 +39,14 @@ namespace EdgeParry
         [DataMember(Name="saddlerSignals")] public int? SaddlerSignals { get; set; }
         [DataMember(Name="detail")] public string Detail;
         public DateTime Recorded;
-        public bool OldRecord { get { return Version == "1.0" || Version == "1.1"; } }
+        [DataMember(Name="ambiguousResponses")] public int? Ambiguous;
+        [DataMember(Name="lateResponses")] public int? Late;
+        [DataMember(Name="projectileUpgrades")] public int? Upgrades;
+        public bool HasBossStats { get { return Version=="1.2" || Version=="1.3"; } }
+        public bool OldRecord { get { return Version == "1.0" || Version == "1.1" || Version == "1.2"; } }
         public string VersionLabel
         {
-            get { return Version == "1.2" ? Version : OldRecord ? Version + " 旧版" : ""; }
+            get { return Version == "1.3" ? Version : OldRecord ? Version + " 旧版" : ""; }
         }
         string AttackSummary(string title, int? attempts, int? responses, int? signals)
         {
@@ -56,13 +60,13 @@ namespace EdgeParry
         {
             get
             {
-                if (Version != "1.1" && Version != "1.2") return "";
+                if (Version != "1.1" && Version != "1.2" && Version != "1.3") return "";
                 return AttackSummary("远程攻击",ProjectileAttempts,ProjectileResponses,ProjectileSignals);
             }
         }
         public string SaddlerSummary
         {
-            get { return Version == "1.2" ? AttackSummary("萨德勒战",SaddlerAttempts,SaddlerResponses,SaddlerSignals) : ""; }
+            get { return HasBossStats ? AttackSummary("萨德勒战",SaddlerAttempts,SaddlerResponses,SaddlerSignals) : ""; }
         }
         public string Timing
         {
@@ -70,10 +74,10 @@ namespace EdgeParry
             {
                 if (!Strict.HasValue) return "";
                 if (!Strict.Value) return "近战和远程均允许普通格挡";
-                if (Version == "1.2" && Saddler == true)
+                if (HasBossStats && Saddler == true)
                     return Ranged == true ? "萨德勒和远程攻击允许普通格挡，其他攻击仅尝试完美弹刀"
                                           : "仅萨德勒允许普通格挡，其他攻击只尝试完美弹刀";
-                if ((Version == "1.1" || Version == "1.2") && Ranged == true) return "近战仅尝试完美弹刀，远程也允许普通格挡";
+                if ((Version == "1.1" || HasBossStats) && Ranged == true) return "近战仅尝试完美弹刀，远程也允许普通格挡";
                 return "仅在完美时机尝试";
             }
         }
@@ -154,10 +158,10 @@ namespace EdgeParry
             foreach (Process p in instances) p.Dispose();
             return instances.Length != 0;
         }
-        enum Edition { Missing, Current, V10, V11 }
+        enum Edition { Missing, Current, V10, V11, V12 }
         static string LegacyVersion(Edition e)
         {
-            return e == Edition.V10 ? "1.0" : e == Edition.V11 ? "1.1" : null;
+            return e == Edition.V10 ? "1.0" : e == Edition.V11 ? "1.1" : e == Edition.V12 ? "1.2" : null;
         }
         Edition Identify(string file)
         {
@@ -172,13 +176,14 @@ namespace EdgeParry
                     while (i < script.Length && f.ReadByte() == script[i]) i++;
                     if (i == script.Length) return Edition.Current;
                 }
-                if (f.Length == 9161 || f.Length == 15623)
+                if (f.Length == 9161 || f.Length == 15623 || f.Length == 24448)
                 {
                     f.Position = 0;
                     using (var sha = SHA256.Create())
                     {
                         string hash = BitConverter.ToString(sha.ComputeHash(f)).Replace("-","");
                         if (hash == Version10Hash) return Edition.V10;
+                        if (hash == "7D646EDCC06587FB8A69A37FF5F0F433C78F0C3D3FB1A111557286B8A50E4E93") return Edition.V12;
                         if (hash == Version11Hash) return Edition.V11;
                     }
                 }
@@ -225,6 +230,37 @@ namespace EdgeParry
             }
             catch (Exception e) { s.Issue = e.Message; }
             return s;
+        }
+        internal void Restore12(string root)
+        {
+            var v=Inspect(root);
+            if (!v.CanChange || !v.Active || v.Legacy || v.Conflict!=null)
+                throw new IOException("请退出游戏并确认当前仅启用瞬刃 1.3。");
+            var backup=Path.Combine(v.Framework,"EdgeParry-v1.2.lua.bak");
+            if (Identify(backup)!=Edition.V12) throw new IOException("没有找到原版 1.2 备份。");
+            string key=Guid.NewGuid().ToString("N");
+            var stage=Path.Combine(v.Framework,key+".tmp");
+            var keep=Path.Combine(v.Framework,"EdgeParry-v1.3-"+key+".lua.bak");
+            File.Copy(backup,stage,false);
+            try
+            {
+                if (Identify(stage)!=Edition.V12 || Identify(v.Live)!=Edition.Current || gameRunning())
+                    throw new IOException("状态已改变，已取消回退。");
+                File.Move(v.Live,keep);
+                try
+                {
+                    if (Identify(keep)!=Edition.Current || gameRunning())
+                        throw new IOException("游戏或脚本已改变。");
+                    File.Move(stage,v.Live);
+                }
+                catch
+                {
+                    try { File.Move(keep,v.Live); }
+                    catch { throw new IOException("请手动恢复 " + keep); }
+                    throw;
+                }
+            }
+            finally { if (File.Exists(stage)) File.Delete(stage); }
         }
         internal void Change(string root, bool enable, string confirmedConflict)
         {
@@ -389,11 +425,11 @@ namespace EdgeParry
 
     internal sealed class PanelWindow : Form
     {
-        const string Title = "瞬刃 · RE4 自动弹刀 1.2";
+        const string Title = "瞬刃 · RE4 自动弹刀 1.3";
         const int W = 644, H = 440;
         readonly Setup setup;
         readonly float scale;
-        readonly ActionButton toggle, browse, details;
+        readonly ActionButton toggle, browse, details, rollback;
         readonly Timer timer = new Timer();
         readonly ToolTip tip = new ToolTip();
         Snapshot view;
@@ -425,6 +461,12 @@ namespace EdgeParry
             ClientSize = new Size(Px(W),Px(H));
             toggle = AddButton("启用自动弹刀",464,96,152,48,ChangeClicked);
             browse = AddButton("更换目录",516,198,100,39,Choose);
+            rollback = AddButton("回退 1.2",385,19,110,39,delegate {
+                if (MessageBox.Show(this,"保留当前脚本备份，恢复原版 1.2？",Title,MessageBoxButtons.YesNo)!=DialogResult.Yes) return;
+                try { setup.Restore12(folder); }
+                catch (Exception ex) { MessageBox.Show(this,ex.Message,Title); }
+                RefreshState();
+            });
             details = AddButton("查看详情",516,351,100,38,ShowDetails);
             RefreshState();
             timer.Interval = 2200;
@@ -455,8 +497,11 @@ namespace EdgeParry
         void RefreshState()
         {
             view = setup.Inspect(folder);
-            toggle.Text = view.Legacy ? (view.Active ? "升级到 1.2" : "升级并启用") : view.Active ? "停用自动弹刀" : "启用自动弹刀";
+            toggle.Text = view.Legacy ? (view.Active ? "升级到 1.3" : "升级并启用") : view.Active ? "停用自动弹刀" : "启用自动弹刀";
             toggle.Primary = !view.Active || view.Legacy;
+            rollback.Visible = view.Active && !view.Legacy && view.Issue==null &&
+                File.Exists(Path.Combine(view.Framework,"EdgeParry-v1.2.lua.bak"));
+            rollback.Enabled = view.CanChange && view.Conflict==null;
             toggle.Enabled = view.CanChange;
             details.Text = view.Last == null && view.Issue == null && view.Conflict == null ? "使用说明" : "查看详情";
             tip.SetToolTip(browse, folder);
@@ -496,8 +541,10 @@ namespace EdgeParry
                 if (r.SaddlerSummary != "") msg += r.SaddlerSummary + "\n";
                 if (r.ProjectileSummary != "" || r.SaddlerSummary != "")
                     msg += "同一次攻击可能产生多次信号。\n";
-                if (r.Version == "1.2" && r.Saddler.HasValue)
+                if (r.HasBossStats && r.Saddler.HasValue)
                     msg += "萨德勒补判    " + (r.Saddler.Value ? "已开启" : "已关闭") + "\n";
+                if (r.Version=="1.3" && r.Ambiguous>=0 && r.Late>=0 && r.Upgrades>=0)
+                    msg += "远程补偿 " + r.Upgrades + "    归属不明 " + r.Ambiguous + "    延迟响应 " + r.Late + "\n";
                 msg += r.Detail + "\n";
                 if (r.State == "ready" && (!r.Perfect.HasValue || r.Perfect < 0))
                     msg += "招架响应指请求后游戏返回的肯定结果，可能含手动操作，不能用来计算完美率。\n";
@@ -510,7 +557,7 @@ namespace EdgeParry
                 "Projectiles: allow regular timing 默认允许飞斧、飞镰和弩箭等使用普通格挡。\n" +
                 "Saddler: knife prompt assist 默认开启。仅在里昂本篇巨型萨德勒战中，对可用小刀格挡的攻击补判，允许普通格挡，不自动闪避。\n" +
                 "只想尝试完美弹刀时，保留第一项并取消后两项。\n\n" +
-                "升级会在 reframework 中按原版本备份脚本，如 EdgeParry-v1.1.lua.bak。\n" +
+                "升级会在 reframework 中按原版本备份脚本，如 EdgeParry-v1.2.lua.bak。\n" +
                 "启用会在 reframework\\autorun 中放入 EdgeParry.lua。\n停用会将其移至 reframework\\EdgeParry.lua.off。";
             MessageBox.Show(this,msg,Title,MessageBoxButtons.OK,MessageBoxIcon.Information);
         }
@@ -524,7 +571,7 @@ namespace EdgeParry
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             Art.Mark(g,27,19,39);
             Art.Text(g,"瞬刃",79,13,68,49,27,Art.Main,true);
-            Art.Text(g,"RE4 自动弹刀   1.2",158,19,220,40,16,Art.Muted,true);
+            Art.Text(g,"RE4 自动弹刀   1.3",158,19,220,40,16,Art.Muted,true);
             using (var line = new Pen(Art.Border))
             {
                 g.DrawLine(line,145,26,145,51);
@@ -542,13 +589,13 @@ namespace EdgeParry
             if (view.Legacy)
             {
                 first = view.LegacyVersion + (view.Active ? " 已启用，可升级" : " 已停用，可升级");
-                second = "升级会备份旧脚本，并启用里昂本篇的萨德勒格挡补判。";
+                second = "升级会备份旧脚本，保留已保存的招架设置。";
             }
             if (view.Conflict != null) second = "可能有冲突，请检查 " + view.Conflict;
             if (view.Running) second = "请先退出游戏，再更改脚本。游戏内可按 F8 临时切换。";
             if (view.Running && view.Active && !view.Legacy && view.Last != null && view.Last.OldRecord)
             {
-                first = "1.2 已安装，等待加载";
+                first = "1.3 已安装，等待加载";
                 second = "最近运行的是 " + view.Last.Version + "。重启游戏，或在标题界面重载脚本。";
             }
             if (view.Issue != null) { first = "暂时无法更改"; second = view.Issue; }
@@ -580,7 +627,7 @@ namespace EdgeParry
                 if (r.SaddlerSummary != "")
                     Art.Text(g,r.SaddlerSummary,29,y,470,25,13,Art.Ok);
                 else if (r.OldRecord && !view.Legacy && view.Active)
-                    Art.Text(g,"启动游戏并加载 1.2 后会更新记录。",29,y,470,25,13,Art.Muted);
+                    Art.Text(g,"启动游戏并加载 1.3 后会更新记录。",29,y,470,25,13,Art.Muted);
             }
         }
     }

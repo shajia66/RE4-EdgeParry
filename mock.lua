@@ -111,7 +111,9 @@ local function fresh(opt)
         reframework={get_game_name=function() return opt.game or "re4" end,
             is_key_down=function(_,vk) assert(vk==0x77);return x.down end},
         re={on_frame=function(fn) x.tick=fn end,on_draw_ui=function(fn) x.ui=fn end,on_script_reset=function(fn) x.flush=fn end},
-        json={dump_file=function(fn,data)
+        json={load_file=function(fn) assert(fn=="EdgeParry_settings.json");return opt.prefs end,
+            dump_file=function(fn,data)
+            if fn=="EdgeParry_settings.json" then x.saved=data;return true end
             assert(fn=="EdgeParry_status.json"); x.report=data
             if opt.ioError then error("write error") end
         end},
@@ -215,7 +217,7 @@ local function ranged(opt)
 end
 local option="Projectiles: allow regular timing"
 local aa=ranged()
-expect("1.2 strict melee and both assists on by default",aa.report.version=="1.2" and aa.report.ranged and aa.report.strict and aa.report.saddler)
+expect("1.3 strict melee and both assists on by default",aa.report.version=="1.3" and aa.report.ranged and aa.report.strict and aa.report.saddler)
 aa:sign(0,0,false,true,enemy)
 expect("melee unaffected by projectile window",aa.calls==0)
 aa:sign(3,0,false,true,axe);aa:reply(1);aa.flush()
@@ -228,7 +230,7 @@ expect("second projectile on next frame gets a new window",aa.calls==2 and aa.re
 aa.p.InputTrigger=false;aa:sign(3,0,false,true,axe);aa:sign(3,0,false,true,sickle)
 expect("one action per player in same frame",aa.calls==2)
 aa:step(1);aa:sign(3,0,false,true,sickle);aa:reply(1);aa:reply(1);aa.flush()
-expect("second same-frame projectile still eligible while visible next frame",aa.calls==3 and aa.report.projectileResponses==2)
+expect("second same-frame projectile still eligible while visible next frame",aa.calls==3 and aa.report.projectileResponses==1 and aa.report.ambiguousResponses==1)
 for _,o in ipairs({axe,bolt,sickle,explosive}) do
     local t=ranged(); t:sign(0,0,false,true,o);t.flush()
     expect("shell on ordinary sign "..o.id,t.calls==1 and t.report.projectileAttempts==1 and t.report.projectileActSignals==1)
@@ -272,7 +274,7 @@ local u=ranged();u.p.InputTrigger=true;u:sign(3,0,false,true,bolt);u.p.InputTrig
 expect("manual input prevents duplicate projectile parry",u.calls==0)
 local mix=ranged();mix:sign(0,0,true,true,enemy);mix.p.InputTrigger=false;mix:step(1);mix:sign(3,0,false,true,axe)
 mix:reply(1);mix:step(1);mix.p.InputTrigger=false;mix:sign(0,0,true,true,enemy);mix:reply(1);mix.flush()
-expect("melee projectile melee counted separately",mix.calls==3 and mix.report.projectileAttempts==1 and mix.report.projectileResponses==1 and mix.report.confirmed==2)
+expect("melee projectile melee counted separately",mix.calls==3 and mix.report.projectileAttempts==1 and mix.report.projectileResponses==0 and mix.report.ambiguousResponses==1 and mix.report.confirmed==1)
 -- Chapter 16. These are synthetic signals, not a recording of a real fight.
 local function part(k,component,name,parent)
     local o={id=k}
@@ -374,4 +376,63 @@ local shared=ranged({bossHook=true,sharedHook=true})
 expect("never attach shared enemy method",not shared.hooks.onPlHitActionSign and shared.report.state=="ready")
 local both=ranged();both:sign(0,0,false,true,bd);both:reply(1);both:step(1);both.p.InputTrigger=false;both:sign(3,0,false,true,bolt);both:reply(1);both.flush()
 expect("separate ranged and boss statistics",both.calls==2 and both.report.saddlerResponses==1 and both.report.projectileResponses==1)
+-- v1.3: overlapping candidates do not imply a match.
+for _,key in ipairs({"normal","confirmed","Accepting","InputTrigger","RequestReserve","RequestAction","unarmed"}) do
+    local t=ranged()
+    t:sign(3,0,false,true,axe);t.p.InputTrigger=false
+    if key=="confirmed" then t:reply(1)
+    elseif key=="unarmed" then t.d.head.armed=false
+    elseif key~="normal" then t.p[key]=true end
+    for i=1,4 do t:step(1);t:sign(3,0,true,true,axe);t.p.InputTrigger=false end
+    t.flush()
+    local n=key=="normal" and 1 or 0
+    expect("bounded projectile upgrade "..key,t.calls==1+n and t.report.projectileUpgrades==n)
+end
+do
+    local t=ranged();t:sign(3,0,false,true,axe);t.p.InputTrigger=false;t:step(1)
+    t.p.IsEnable=true;t.p.ActionTarget=axe;t.p.JustTiming=true;t:update();t:reply(1);t.flush()
+    expect("same attack upgrade keeps a single reply candidate",t.calls==2 and t.report.projectileResponses==1)
+    local u=ranged();u:sign(3,0,true,true,axe);u.p.InputTrigger=false;u:step(1);u:sign(3,0,true,true,axe)
+    expect("perfect projectile never retried",u.calls==1)
+end
+for _,kind in ipairs({11,23}) do
+    for _,target in ipairs({false,bd,axe}) do
+        local t=ranged();t:sign(3,0,false,false,axe);t:step(1);t:sign(kind,0,false,false,bd)
+        t.p.IsEnable=true;t.p.ActionTarget=target or nil;t:update()
+        expect("dodge cue with target "..(target and target.id or "none").." / "..kind,t.calls==(target==axe and 1 or 0))
+    end
+end
+do
+    local t=ranged();t.p.IsOpenGui=true;t.p.ActionTarget=bd;t:update()
+    t.p.IsOpenGui=false;t:update();t:step(1);t.p.InputTrigger=false;t.p.IsOpenGui=true;t:update();t:update()
+    expect("same-frame boss close then reopen",t.calls==2)
+    local u=fresh();u.p.ActionTarget=enemy;u:update();u.p.InputTrigger=false;u:step(1)
+    u.p.ActionTarget=otherBoss;u:update();u.p.InputTrigger=false;u:step(1);u:update()
+    expect("melee switch then same target",u.calls==2)
+    local z=ranged();z:sign(0,0,true,true,enemy);z.p.InputTrigger=false;z:sign(0,0,true,true,otherBoss)
+    expect("two melee sources same frame",z.calls==1)
+end
+for _,delay in ipairs({0,8,9,29,30,31}) do
+    local t=ranged();t:sign(0,0,false,true,bd);t:step(delay);t:reply(1);t:reply(1);t.flush()
+    expect("response age "..delay,t.report.saddlerResponses==(delay<=8 and 1 or 0)
+        and t.report.lateResponses==(delay>8 and delay<=30 and 1 or 0))
+end
+do
+    local t=ranged();t:sign(3,0,false,true,axe);t:step(1);t.p.InputTrigger=false;t:sign(0,0,false,true,bd)
+    t:reply(1);t:reply(1);t.flush()
+    expect("ambiguous boss vs shot",t.report.ambiguousResponses==1 and t.report.confirmed==0
+        and t.report.projectileResponses==0 and t.report.saddlerResponses==0)
+    local v=ranged();v:option(option,false);v:option(bopt,false)
+    local w=ranged({prefs=v.saved})
+    expect("settings survive reload",w.report.enabled and not w.report.ranged and not w.report.saddler and w.report.strict)
+    local bad=ranged({prefs={strict="no",ranged=1,saddler={}}})
+    expect("bad setting types ignored",bad.report.strict and bad.report.ranged and bad.report.saddler)
+end
+do
+    local t=ranged();t:sign(3,0,false,true,axe);t.p.InputTrigger=false;t:step(1)
+    t.p.JustTiming=true;t.p.IsEnable=true;t:update()
+    expect("no speculative upgrade on missing target",t.calls==1)
+    local u=fresh();u:update();u:update(nil,u.other);u.p.InputTrigger=false;u:sign(3,0,true,true,axe)
+    expect("per-player limit survives interleaved drivers",u.calls==2)
+end
 print("PASS "..passed)

@@ -1,4 +1,4 @@
--- Edge Parry 1.2 | Resident Evil 4 (2023), REFramework Lua
+-- Edge Parry 1.3 | Resident Evil 4 (2023), REFramework Lua
 -- Single-player only. Never synthesize OS input, change save data, or bypass damage checks.
 if reframework:get_game_name() ~= "re4" then return end
 
@@ -6,7 +6,7 @@ local TITLE, OUT = "Edge Parry", "EdgeParry_status.json"
 local status, detail, active = "unsupported", "Checking RE4 bindings", false
 local frame, pressed, flash, dirty, flushed = 0, false, 0, true, -1000
 local strict, requests, positives, signs, windows = true, 0, 0, 0, 0
-local lastSeen, owner, issued, lastRequest, lastReply = -100, nil, false, -100, -100
+local lastSeen, owner, issued, lastRequest = -100, nil, false, -100
 local ranged, shotSignals, shotRequests, shotReplies = true, 0, 0, 0
 local shotJust, shotAct, shotReady, shotTarget, lastWasShot = 0,0,0,0,false
 local pending, latestMelee, shots, types = nil, nil, {}, {}
@@ -17,8 +17,23 @@ local bind = {}
 -- objects, only scalar identities and short-lived, player-local timing data.
 local boss={on=true, signals=0, tries=0, replies=0, prompts=0, just=0,
             rearmed=0, skipped=0, cache={}, last="None"}
+local waiting, ambiguous, late, upgrades = {},0,0,0
+local meleeSource, dodge
+local sentThisFrame={}
+local config="EdgeParry_settings.json"
+local loaded,prefs=pcall(json.load_file,config)
+if loaded and type(prefs)=="table" then
+    if type(prefs.strict)=="boolean" then strict=prefs.strict end
+    if type(prefs.ranged)=="boolean" then ranged=prefs.ranged end
+    if type(prefs.saddler)=="boolean" then boss.on=prefs.saddler end
+end
+prefs=nil
+local function saveSettings()
+    local ok,v=pcall(json.dump_file,config,{strict=strict,ranged=ranged,saddler=boss.on})
+    if not ok or v==false then log.warn("[EdgeParry] Cannot save settings") end
+end
 local function reset_boss()
-    boss.gate,boss.cue,boss.block,boss.request,boss.tag=nil,nil,nil,nil,nil
+    boss.gate,boss.cue,boss.block,boss.tag=nil,nil,nil,nil
     boss.cache={}
 end
 
@@ -26,12 +41,13 @@ local function reset_gate()
     lastSeen, owner, issued, lastRequest = -100, nil, false, -100
     pending, latestMelee, shots, types = nil, nil, {}, {}
     lastDriver, lastSource, lastWasShot = nil, nil, false
+    waiting,meleeSource,dodge={},nil,nil
     reset_boss()
 end
 local function report()
     local data = {
         state=status, detail=detail, attempts=requests, perfect=-1, confirmed=positives,
-        version="1.2", enabled=active, strict=strict, windows=windows, signs=signs,
+        version="1.3", enabled=active, strict=strict, windows=windows, signs=signs,
         saddler=boss.on, saddlerSignals=boss.signals, saddlerAttempts=boss.tries,
         saddlerResponses=boss.replies, saddlerPromptAttempts=boss.prompts,
         saddlerJustAttempts=boss.just, saddlerRearmed=boss.rearmed,
@@ -39,7 +55,8 @@ local function report()
         ranged=ranged, projectileSignals=shotSignals, projectileAttempts=shotRequests,
         projectileResponses=shotReplies, projectileJustSignals=shotJust,
         projectileActSignals=shotAct, projectileWindowAttempts=shotReady,
-        projectileTargetAttempts=shotTarget,
+        projectileTargetAttempts=shotTarget, projectileUpgrades=upgrades,
+        ambiguousResponses=ambiguous, lateResponses=late,
         last=note, bindings=bind
     }
     local ok, v = pcall(json.dump_file, OUT, data)
@@ -203,12 +220,12 @@ local function setup()
         return yes
     end
     local inputSetter = not inputField and lookup(pt,"set_InputTrigger",true)
-    local function issue(d,p,shot,reason,saddlerGate)
+    local function issue(d,p,shot,reason,saddlerGate,perfect,sourceKey)
         local who = id(d)
         local gate
         if saddlerGate then
             gate=saddlerGate
-            if gate.done or (lastDriver==who and lastRequest==frame) then return end
+            if gate.done or sentThisFrame[who] then return end
         elseif shot then
             gate=shots[shot]
             if not gate or gate.who~=who or frame-gate.seen>2 then
@@ -217,13 +234,24 @@ local function setup()
                 windows,dirty=windows+1,true
             end
             gate.seen=frame
-            if gate.done or (lastDriver==who and lastRequest==frame) then return end
+            if sentThisFrame[who] then return end
+            if gate.done then
+                -- Only a named, unacknowledged regular attempt can be upgraded.
+                if not perfect or (reason=="window" and sourceKey~=shot) or shot=="unnamed" or not gate.sent or frame<=gate.sent
+                  or gate.perfect or gate.confirmed or gate.uncertain or gate.used then return end
+                gate.used=true
+                if triggered(p) or (queued and queued(p)) or (action and action(p))
+                  or (accepting and accepting(p)) then return end
+            end
         else
-            if frame-lastSeen>1 or who~=owner then
+            if frame-lastSeen>1 or who~=owner or
+              (sourceKey and meleeSource and sourceKey~=meleeSource and frame>lastSeen) then
+                meleeSource=sourceKey
                 issued,owner,windows,dirty=false,who,windows+1,true
             end
+            meleeSource=meleeSource or sourceKey
             lastSeen=frame
-            if issued or (lastDriver==who and lastRequest==frame) then return end
+            if issued or sentThisFrame[who] then return end
         end
         -- Yield to an existing manual input. No repeated requests for a sustained sign.
         if triggered(p) or (queued and queued(p)) or (action and action(p)) then
@@ -237,6 +265,7 @@ local function setup()
             return
         end
         if gate then gate.done=true else issued=true end
+        sentThisFrame[who]=true
         reserve:call(d)
         -- A reservation and a rising input edge are separate values on TDB 71.
         -- Use the transient, parry-only input flag. Its lifetime is owned by the game.
@@ -245,7 +274,10 @@ local function setup()
             elseif inputSetter then inputSetter:call(p,true) end
         end
         lastDriver,lastSource,lastWasShot=who,shot,shot~=nil
-        boss.request=saddlerGate
+        -- Keep only scalar identities and Lua gates. A retry belongs to the same attack.
+        local entry=gate or {}
+        entry.sent,entry.category=frame,saddlerGate and "boss" or shot and "shot" or "melee"
+        waiting[entry]=true
         lastRequest,requests,dirty,note=frame,requests+1,true,"Parry requested"
         if saddlerGate then
             gate.sent,gate.mode=frame,reason
@@ -253,6 +285,8 @@ local function setup()
             if reason=="perfect" then boss.just=boss.just+1 else boss.prompts=boss.prompts+1 end
             note="Saddler / "..reason
         elseif shot then
+            gate.perfect=perfect
+            if gate.used then upgrades=upgrades+1 end
             shotRequests=shotRequests+1
             if reason=="window" then shotReady=shotReady+1 end
             if reason=="target" then shotTarget=shotTarget+1 end
@@ -274,7 +308,7 @@ local function setup()
         local fresh=not g or g.who~=who or frame-g.seen>1 or
             (sign and key and g.source and g.source~=key and frame>g.start) or
             (actionId and g.action and actionId~=g.action and frame>g.start) or
-            (g.closed and g.closed>g.seen)
+            g.closed
         if fresh then
             if g and g.who==who and frame-g.seen<=2 then boss.rearmed=boss.rearmed+1 end
             g={who=who,source=key,action=actionId,done=false,start=frame}
@@ -287,7 +321,7 @@ local function setup()
         end
         if key and not g.source then g.source=key end
         if actionId then g.action=actionId end
-        if perfect and g.done and g.sent and g.mode~="perfect" and not g.confirmed
+        if perfect and g.done and g.sent and g.mode~="perfect" and not g.confirmed and not g.uncertain
           and frame>g.sent and not triggered(p) and not (queued and queued(p))
           and not (action and action(p)) and not (accepting and accepting(p)) then
             -- A regular attempt may have expired before the real perfect edge.
@@ -313,6 +347,7 @@ local function setup()
         -- Normal, both Krauser signs, projectiles, special knife and Garrador.
         if buttonType(s)~=0 or not (kind and (kind==throwSign or (kind>=0 and kind<5) or kind==13)) then
             -- Sidestep and backflip are not requests to raise the knife.
+            if kind==11 or kind==23 then dodge={who=who,at=frame} end
             if boss.on and (kind==11 or kind==23 or isBoss(obj,k)) then
                 boss.cue,boss.block=nil,{who=who,at=frame}
                 boss.skipped,dirty=boss.skipped+1,true
@@ -333,7 +368,7 @@ local function setup()
             local key=k or "unnamed"
             pending={at=frame,who=who,key=key,source=k}
             if perfect or (ordinary and (ranged or not strict)) then
-                issue(d,p,key,perfect and "just" or "action")
+                issue(d,p,key,perfect and "just" or "action",nil,perfect)
             end
         else
             latestMelee={at=frame,who=who,source=k}
@@ -348,7 +383,7 @@ local function setup()
                 return
             end
             if k then boss.cue=nil end
-            if perfect or (not strict and ordinary) then issue(d,p) end
+            if perfect or (not strict and ordinary) then issue(d,p,nil,nil,nil,nil,k) end
         end
     end
     local function check(args)
@@ -357,7 +392,7 @@ local function setup()
         if not p then return end
         local available=enabled(p) or (enabling and enabling(p))
         if not available and not (boss.on and prompt(p)) then
-            if boss.gate and boss.gate.opened and boss.gate.who==id(d) then boss.gate.closed=frame end
+            if boss.gate and boss.gate.opened and boss.gate.who==id(d) then boss.gate.closed=true end
             return
         end
         local who=id(d)
@@ -366,6 +401,7 @@ local function setup()
         local melee=latestMelee and latestMelee.who==who and frame-latestMelee.at<=1
         local obj=target and target(p)
         local k=id(obj)
+        if not k and dodge and dodge.who==who and frame-dodge.at<=1 then return end
         local tagged=boss.on and boss.cue and boss.cue.who==who and frame-boss.cue.at<=1
         local fromBoss=boss.on and (isBoss(obj,k) or (tagged and (not k or k==boss.cue.source)))
         if fromBoss and not (recent and (not k or k==pending.source) and not melee) then
@@ -380,7 +416,7 @@ local function setup()
         if not available then return end
         local matches = recent and (not k or not pending.source or k==pending.source)
         if matches and (not melee or (k and k==pending.source and k~=latestMelee.source)) then
-            if perfect or ranged or not strict then issue(d,p,pending.key,"window") end
+            if perfect or ranged or not strict then issue(d,p,pending.key,"window",nil,perfect,k) end
             return
         end
         -- Require a live target and an enabled window. A stale Throw enum by
@@ -389,7 +425,7 @@ local function setup()
             local shell=isShell(obj,k)
             local marked=not melee and throwKind and currentKind and currentKind(p)==throwKind
             if shell or marked then
-                if perfect or ranged or not strict then issue(d,p,k,"target") end
+                if perfect or ranged or not strict then issue(d,p,k,"target",nil,perfect) end
                 return
             end
         end
@@ -399,7 +435,7 @@ local function setup()
            and (not k or k==lastSource or lastSource=="unnamed") then return end
         if boss.on and boss.gate and boss.gate.who==who and frame-boss.gate.seen<=1 and not k
            and (not melee or latestMelee.boss) then return end
-        if perfect or not strict then issue(d,p) end
+        if perfect or not strict then issue(d,p,nil,nil,nil,nil,k or (melee and latestMelee.source or nil)) end
     end
     local function guarded(fn)
         return function(args)
@@ -441,24 +477,34 @@ local function setup()
     sdk.hook(update,guarded(check),original)
     sdk.hook(consume,guarded(check),original)
     sdk.hook(hit,function() end,function(ret)
-        if active and lastRequest>lastReply and frame-lastRequest<=30 then
+        if active and next(waiting) then
             local ok,v=pcall(sdk.to_int64,ret)
             if ok and v and (v & 1)==1 then
-                lastReply,positives,dirty,note=frame,positives+1,true,"Positive onHitParry response"
-                if boss.request then
-                    boss.request.confirmed=true
-                    boss.replies=boss.replies+1
-                    note="Positive response after Saddler request"
-                elseif lastWasShot then
-                    shotReplies=shotReplies+1
-                    note="Positive response after projectile request"
+                local count,candidate=0,nil
+                for e in pairs(waiting) do
+                    if frame-e.sent<=30 then count,candidate=count+1,e end
                 end
+                -- The callback has no verified attack ID. Never guess the newest source.
+                if count>1 then
+                    ambiguous=ambiguous+1
+                    for e in pairs(waiting) do e.uncertain=true end
+                elseif candidate and frame-candidate.sent<=8 then
+                    candidate.confirmed=true
+                    positives=positives+1
+                    if candidate.category=="boss" then boss.replies=boss.replies+1
+                    elseif candidate.category=="shot" then shotReplies=shotReplies+1 end
+                elseif candidate then
+                    late=late+1
+                    candidate.uncertain=true
+                end
+                waiting={}
+                dirty=true
             end
         end
         return ret
     end)
     bind.events=(readSignal and 4 or 3)+(bind.saddlerObserver and 1 or 0)
-    status,active,detail="ready",true,"RE4 / Edge 1.2 / TDB "..sdk.get_tdb_version().." / "..bind.events.." callbacks"
+    status,active,detail="ready",true,"RE4 / Edge 1.3 / TDB "..sdk.get_tdb_version().." / "..bind.events.." callbacks"
     log.info("[EdgeParry] "..detail)
 end
 
@@ -470,7 +516,9 @@ end
 report()
 re.on_frame(function()
     frame=frame+1
+    if next(sentThisFrame) then sentThisFrame={} end
     if frame%30==0 then
+        for e in pairs(waiting) do if frame-e.sent>30 then waiting[e]=nil end end
         for k,c in pairs(types) do if frame-c.at>10 then types[k]=nil end end
         for k,g in pairs(shots) do if frame-g.seen>2 then shots[k]=nil end end
         for k,c in pairs(boss.cache) do if frame-c.at>8 then boss.cache[k]=nil end end
@@ -490,15 +538,16 @@ re.on_draw_ui(function()
         local changed,value=imgui.checkbox("Auto parry   [F8]",active)
         if changed then toggle(value) end
         changed,value=imgui.checkbox("Perfect timing only",strict)
-        if changed then strict=value; reset_gate(); dirty=true end
+        if changed then strict=value; reset_gate(); saveSettings(); dirty=true end
         changed,value=imgui.checkbox("Projectiles: allow regular timing",ranged)
-        if changed then ranged=value; reset_gate(); dirty=true end
+        if changed then ranged=value; reset_gate(); saveSettings(); dirty=true end
         changed,value=imgui.checkbox("Saddler: knife prompt assist",boss.on)
-        if changed then boss.on=value; reset_boss(); dirty=true end
+        if changed then boss.on=value; reset_gate(); saveSettings(); dirty=true end
         imgui.text("Requests  "..requests.."    Positive responses  "..positives)
         imgui.text("Projectiles  "..shotRequests.."    Positive responses  "..shotReplies)
         imgui.text("Saddler  "..boss.tries.."    Positive responses  "..boss.replies)
         imgui.text("Positive responses do not verify perfect timing.")
+        imgui.text("Projectile upgrades  "..upgrades.."    Ambiguous  "..ambiguous.."    Late  "..late)
         imgui.text(note)
     end
     imgui.text(detail)

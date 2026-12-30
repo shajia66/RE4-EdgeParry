@@ -40,6 +40,7 @@ return table.concat(tests,",")
   for (const [name,expected] of [
     ['v1/EdgeParry.lua','0,1,0,0,0,1,0,0,1,0,0'],
     ['package-1.1/EdgeParry.lua','0,1,1,1,1,2,0,0,1,0,0'],
+    ['package-1.2/EdgeParry.lua','0,1,1,1,1,2,0,1,2,0,1'],
     ['EdgeParry.lua','0,1,1,1,1,2,0,1,2,0,1']
   ]){
     const l=await new LuaFactory().createEngine();
